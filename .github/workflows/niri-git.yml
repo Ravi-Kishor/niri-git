@@ -43,8 +43,8 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          pacman -Sy --noconfirm archlinux-keyring
-          pacman -Syu --noconfirm --needed \
+          pacman -Sy --noconfirm --noprogressbar archlinux-keyring
+          pacman -Syu --noconfirm --noprogressbar --needed \
             base-devel git sudo pkgconf \
             cairo glib2 libdisplay-info libinput libxkbcommon \
             mesa pango pixman seatd systemd-libs \
@@ -79,6 +79,7 @@ jobs:
           set -euo pipefail
 
           cat > /home/builder/.makepkg.conf << 'EOF'
+          PACKAGER="Ravi Kishor <github@ravi>"
           MAKEFLAGS="-j$(nproc)"
           COMPRESSZST=(zstd -c -T0 --ultra -20 -)
           PKGEXT='.pkg.tar.zst'
@@ -88,7 +89,7 @@ jobs:
           pkgname=niri-git
           pkgver=0
           pkgrel=1
-          pkgdesc="Scrollable-tiling Wayland compositor (Zen3 + Fat LTO)"
+          pkgdesc="Scrollable-tiling Wayland compositor (Zen 3 / 5600GT / Fat LTO + ICF)"
           arch=(x86_64)
           url="https://github.com/niri-wm/niri"
           license=(GPL-3.0-or-later)
@@ -103,7 +104,7 @@ jobs:
           provides=(niri wayland-compositor)
           conflicts=(niri niri-bin)
 
-          options=(!lto !debug strip)
+          options=(!lto !debug !docs !libtool !staticlibs strip)
 
           source=("niri::git+$url.git")
           b2sums=('SKIP')
@@ -126,9 +127,9 @@ jobs:
             export CC=clang
             export CXX=clang++
 
-            export CFLAGS="-O2 -pipe -march=znver3 -mtune=znver3 -fno-plt -ffunction-sections -fdata-sections"
+            export CFLAGS="-O2 -g0 -pipe -march=znver3 -mtune=znver3 -fcf-protection=none -fno-plt -fno-ident -fmerge-all-constants -ffunction-sections -fdata-sections"
             export CXXFLAGS="$CFLAGS"
-            export LDFLAGS="-fuse-ld=lld -Wl,-O2,--as-needed,--gc-sections,-z,pack-relative-relocs"
+            export LDFLAGS="-fuse-ld=lld -Wl,-O2 -Wl,--as-needed -Wl,--gc-sections -Wl,--icf=safe -Wl,-z,pack-relative-relocs"
 
             export RUSTFLAGS="-C target-cpu=znver3 -C linker=clang -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-O2 -C link-arg=-Wl,--as-needed -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,-z,pack-relative-relocs"
 
@@ -156,6 +157,22 @@ jobs:
             install -Dm644 resources/niri.desktop -t "$pkgdir/usr/share/wayland-sessions/"
             install -Dm644 resources/niri-portals.conf -t "$pkgdir/usr/share/xdg-desktop-portal/"
             install -Dm644 resources/default-config.kdl -t "$pkgdir/usr/share/doc/niri/"
+
+            # Drop-in runtime tuning for Zen 3 / 5600GT (Vega 7 / 144 Hz):
+            # - High CPU priority & OOM protection for smooth 144 Hz frame pacing
+            # - Aggressive glibc arena & trim tuning for Mesa / Cairo / Pango
+            # - Mesa glthread for Vega 7 OpenGL command marshaling
+            # - Quiet Rust journal logging
+            install -d "$pkgdir/usr/lib/systemd/user/niri.service.d"
+            printf '%s\n' \
+              '[Service]' \
+              'Nice=-10' \
+              'OOMScoreAdjust=-500' \
+              'Environment="GLIBC_TUNABLES=glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=65536:glibc.malloc.mmap_threshold=65536"' \
+              'Environment="mesa_glthread=true"' \
+              'Environment="RUST_LOG=warn"' \
+              > "$pkgdir/usr/lib/systemd/user/niri.service.d/10-zen3-tuning.conf"
+            chmod 0644 "$pkgdir/usr/lib/systemd/user/niri.service.d/10-zen3-tuning.conf"
           }
           EOF
 
@@ -183,6 +200,7 @@ jobs:
 
           mkdir -p release
           cp "$PKG_PATH" "release/$PKG_FILE"
+          sha256sum "release/$PKG_FILE" > "release/${PKG_FILE}.sha256"
 
           echo "Binary size:"
           ls -lh /home/builder/cargo-target/release/niri
@@ -192,34 +210,17 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=${VERSION}-zen3" >> "$GITHUB_OUTPUT"
 
-      - name: Check if release tag already exists
-        if: steps.check.outputs.skip != 'true'
-        id: check_release
-        run: |
-          set -euo pipefail
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            "https://api.github.com/repos/${{ github.repository }}/releases/tags/${{ steps.pkg.outputs.tag }}")
-          if [ "$STATUS" = "200" ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Upload artifact
-        if: steps.check.outputs.skip != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: niri-zen3-${{ steps.pkg.outputs.version }}
-          path: release/*.pkg.tar.zst
-
       - name: Create GitHub Release
-        if: steps.check.outputs.skip != 'true' && steps.check_release.outputs.exists != 'true'
-        uses: softprops/action-gh-release@v2
+        if: steps.check.outputs.skip != 'true'
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.pkg.outputs.tag }}
           name: niri-git ${{ steps.pkg.outputs.version }} (Zen3 + Fat LTO)
-          files: release/*.pkg.tar.zst
+          files: |
+            release/*.pkg.tar.zst
+            release/*.sha256
+          overwrite_files: true
           fail_on_unmatched_files: true
+          make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
