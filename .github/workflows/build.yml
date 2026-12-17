@@ -1,121 +1,95 @@
-name: Build niri-git (Zen 3 Optimized + Thin LTO)
+name: Build niri-git v2 (Zen3 + Fat LTO)
 
 permissions:
   contents: write
 
 on:
   workflow_dispatch:
-    inputs:
-      force:
-        description: "Rebuild even if a release for the current upstream commit exists"
-        type: boolean
-        default: false
-  #schedule:
-  #  - cron: "0 */12 * * *"
-
-concurrency:
-  group: niri-git-znver3-release
-  cancel-in-progress: false
-
-env:
-  UPSTREAM_REPO: https://github.com/niri-wm/niri.git
+  schedule:
+    - cron: "0 */12 * * *"
 
 jobs:
-  check:
-    name: Resolve upstream and skip if already released
-    runs-on: ubuntu-latest
-    outputs:
-      commit: ${{ steps.resolve.outputs.commit }}
-      short: ${{ steps.resolve.outputs.short }}
-      skip: ${{ steps.resolve.outputs.skip }}
-    steps:
-      - name: Resolve upstream HEAD and check for existing release
-        id: resolve
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          FORCE: ${{ inputs.force }}
-        run: |
-          set -euo pipefail
-
-          COMMIT="$(git ls-remote "$UPSTREAM_REPO" HEAD | awk '{print $1}')"
-          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "ERROR: could not resolve upstream HEAD"
-            exit 1
-          }
-
-          SHORT="${COMMIT:0:7}"
-          SKIP=false
-
-          if [[ "$FORCE" != "true" ]] && \
-             gh release list --repo "$GITHUB_REPOSITORY" --limit 20 --json tagName -q '.[].tagName' \
-             | grep -q "${SHORT}-znver3-thin"; then
-            SKIP=true
-          fi
-
-          {
-            echo "commit=$COMMIT"
-            echo "short=$SHORT"
-            echo "skip=$SKIP"
-          } >> "$GITHUB_OUTPUT"
-          echo "Upstream: $COMMIT ($SHORT) | Skip: $SKIP"
-
   build:
-    name: Build niri-git (5600GT Personal)
-    needs: check
-    if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
-    env:
-      UPSTREAM_COMMIT: ${{ needs.check.outputs.commit }}
 
     steps:
-      - name: Update Arch and install dependencies
-        shell: bash
+      - name: Check upstream commit and existing release
+        id: check
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --noprogressbar
-          pacman -S --noconfirm --needed --noprogressbar \
-            base-devel git pkgconf zstd lld mold sccache \
+          SHA=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/niri-wm/niri/commits/main" \
+            | sed -n 's/.*"sha": "\([0-9a-f]\{7\}\).*/\1/p' | head -n 1)
+          test -n "$SHA"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+          # Skip scheduled builds if a release for this commit already exists
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            if curl -fsSL \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              "https://api.github.com/repos/${{ github.repository }}/releases?per_page=10" \
+              | grep -q "g${SHA}"; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Release for commit $SHA already exists. Skipping build."
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Update system and install dependencies
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          pacman -Sy --noconfirm --noprogressbar archlinux-keyring
+          pacman -Syu --noconfirm --noprogressbar --needed \
+            base-devel git sudo pkgconf \
             cairo glib2 libdisplay-info libinput libxkbcommon \
             mesa pango pixman seatd systemd-libs \
             wayland wayland-protocols \
             pipewire libpipewire \
-            clang llvm rust
+            clang llvm lld rust
 
-          useradd -m builder
-          install -d -o builder -g builder \
-            /home/builder/niri-build \
-            /home/builder/.cargo/registry \
-            /home/builder/.cargo/git \
-            /home/builder/.cache/sccache
+      - name: Create builder user
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          useradd -m -s /bin/bash builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+          chmod 0440 /etc/sudoers.d/builder
+          mkdir -p /home/builder/.cargo /home/builder/cargo-target
 
-      - name: Cache Cargo registry and sccache
+      - name: Cache Cargo registry and target directory
+        if: steps.check.outputs.skip != 'true'
         uses: actions/cache@v4
         with:
           path: |
-            /home/builder/.cargo/registry/index
-            /home/builder/.cargo/registry/cache
-            /home/builder/.cargo/git/db
-            /home/builder/.cache/sccache
-          key: niri-rust-znver3-${{ needs.check.outputs.commit }}
+            /home/builder/.cargo/registry
+            /home/builder/.cargo/git
+            /home/builder/cargo-target
+          key: cargo-zen3-fatlto-o2-${{ runner.os }}-${{ steps.check.outputs.sha }}
           restore-keys: |
-            niri-rust-znver3-
+            cargo-zen3-fatlto-o2-${{ runner.os }}-
 
-      - name: Pre-clone upstream and create PKGBUILD
-        shell: bash
+      - name: Configure makepkg and create PKGBUILD
+        if: steps.check.outputs.skip != 'true'
         run: |
           set -euo pipefail
 
-          git clone --filter=blob:none --no-checkout "$UPSTREAM_REPO" /home/builder/niri-build/src/niri
-          git -C /home/builder/niri-build/src/niri checkout --detach "$UPSTREAM_COMMIT"
+          cat > /home/builder/.makepkg.conf << 'EOF'
+          PACKAGER="Ravi Kishor <github@ravi>"
+          MAKEFLAGS="-j$(nproc)"
+          COMPRESSZST=(zstd -c -T0 --ultra -20 -)
+          PKGEXT='.pkg.tar.zst'
+          EOF
 
-          cat > /home/builder/niri-build/PKGBUILD << 'EOF'
+          cat > /home/builder/PKGBUILD << 'EOF'
           pkgname=niri-git
           pkgver=0
           pkgrel=1
-          pkgdesc="Scrollable-tiling Wayland compositor (Ryzen 5600GT znver3 + Cross-Lang Thin LTO)"
+          pkgdesc="Scrollable-tiling Wayland compositor (Zen 3 / 5600GT / Fat LTO + ICF)"
           arch=(x86_64)
           url="https://github.com/niri-wm/niri"
           license=(GPL-3.0-or-later)
@@ -124,124 +98,145 @@ jobs:
             cairo glib2 libdisplay-info libinput libpipewire libxkbcommon
             mesa pango pixman seatd systemd-libs pipewire
           )
-          makedepends=(clang llvm lld mold rust git pkgconf libpipewire sccache)
+
+          makedepends=(clang llvm lld rust git pkgconf)
 
           provides=(niri wayland-compositor)
           conflicts=(niri niri-bin)
 
-          options=(!lto !debug)
+          options=(!lto !debug !docs !libtool !staticlibs strip)
+
+          source=("niri::git+$url.git")
+          b2sums=('SKIP')
 
           pkgver() {
-            cd "$srcdir/niri"
+            cd niri
             git describe --long --tags --abbrev=7 2>/dev/null | \
               sed 's/\([^-]*-g\)/r\1/;s/-/./g;s/^v//' || \
               printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
           }
 
           prepare() {
-            cd "$srcdir/niri"
-            export CARGO_HOME="/home/builder/.cargo"
-            cargo fetch --locked --target x86_64-unknown-linux-gnu
+            cd niri
+            cargo fetch --locked
           }
 
           build() {
-            cd "$srcdir/niri"
+            cd niri
 
-            export CARGO_HOME="/home/builder/.cargo"
-            export RUSTC_WRAPPER="sccache"
-            export SCCACHE_DIR="/home/builder/.cache/sccache"
-            export SCCACHE_CACHE_SIZE="2G"
-
-            # 1. Pure Clang/LLVM Toolchain for Cross-Language C+Rust ThinLTO on znver3
             export CC=clang
             export CXX=clang++
-            export AR=llvm-ar
-            export NM=llvm-nm
-            export RANLIB=llvm-ranlib
-            export CFLAGS="-O3 -g0 -pipe -march=znver3 -mtune=znver3 -flto=thin -fno-plt -fno-math-errno -fno-trapping-math"
+
+            export CFLAGS="-O2 -g0 -pipe -march=znver3 -mtune=znver3 -fcf-protection=none -fno-plt -fno-ident -fmerge-all-constants -ffunction-sections -fdata-sections"
             export CXXFLAGS="$CFLAGS"
+            export LDFLAGS="-fuse-ld=lld -Wl,-O2 -Wl,--as-needed -Wl,--gc-sections -Wl,--icf=safe -Wl,-z,pack-relative-relocs"
 
-            # 2. Aggressive 5600GT Zen 3 Rust Flags + Cross-Lang LTO + RELR
-            export RUSTFLAGS="-C target-cpu=znver3 -C llvm-args=-fp-contract=fast -C strip=symbols -C linker-plugin-lto -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-O2 -C link-arg=-Wl,--as-needed -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,-z,pack-relative-relocs"
+            export RUSTFLAGS="-C target-cpu=znver3 -C linker=clang -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-O2 -C link-arg=-Wl,--as-needed -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,-z,pack-relative-relocs"
 
-            # 3. Thin LTO + Single Codegen Unit for Maximum Inlining across 16MB L3 Cache
-            export CARGO_PROFILE_RELEASE_LTO=thin
+            export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
+            export CARGO_PROFILE_RELEASE_LTO=fat
             export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-            export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
             export CARGO_PROFILE_RELEASE_PANIC=abort
+            export CARGO_PROFILE_RELEASE_DEBUG=0
+            export CARGO_PROFILE_RELEASE_STRIP=symbols
             export CARGO_PROFILE_RELEASE_INCREMENTAL=false
 
-            # 4. Bindgen / PipeWire Fixes
             export LIBCLANG_PATH="/usr/lib"
             export BINDGEN_EXTRA_CLANG_ARGS="$(pkg-config --cflags libpipewire-0.3 libspa-0.2)"
-            export CARGO_TARGET_DIR=target
+            export CARGO_TARGET_DIR="/home/builder/cargo-target"
 
-            # Strip unused dinit init-system support; build only systemd, dbus, and screencast
-            cargo build --frozen --release \
-              --no-default-features \
-              --features dbus,systemd,xdp-gnome-screencast
+            cargo build --release --frozen
           }
 
           package() {
-            cd "$srcdir/niri"
-            install -Dm755 target/release/niri -t "$pkgdir/usr/bin/"
+            cd niri
+            local target_dir="/home/builder/cargo-target/release"
+            install -Dm755 "$target_dir/niri" -t "$pkgdir/usr/bin/"
             install -Dm755 resources/niri-session -t "$pkgdir/usr/bin/"
             install -Dm644 resources/niri{.service,-shutdown.target} -t "$pkgdir/usr/lib/systemd/user/"
             install -Dm644 resources/niri.desktop -t "$pkgdir/usr/share/wayland-sessions/"
             install -Dm644 resources/niri-portals.conf -t "$pkgdir/usr/share/xdg-desktop-portal/"
             install -Dm644 resources/default-config.kdl -t "$pkgdir/usr/share/doc/niri/"
 
-            install -d "$pkgdir/usr/share/bash-completion/completions" \
-              "$pkgdir/usr/share/zsh/site-functions" \
-              "$pkgdir/usr/share/fish/vendor_completions.d"
-
-            ./target/release/niri completions bash > "$pkgdir/usr/share/bash-completion/completions/niri"
-            ./target/release/niri completions zsh  > "$pkgdir/usr/share/zsh/site-functions/_niri"
-            ./target/release/niri completions fish > "$pkgdir/usr/share/fish/vendor_completions.d/niri.fish"
+            # Drop-in runtime tuning for Zen 3 / 5600GT (Vega 7 / 144 Hz):
+            # - High CPU priority & OOM protection for smooth 144 Hz frame pacing
+            # - Aggressive glibc arena & trim tuning for Mesa / Cairo / Pango
+            # - Mesa glthread for Vega 7 OpenGL command marshaling
+            # - Quiet Rust journal logging
+            install -d "$pkgdir/usr/lib/systemd/user/niri.service.d"
+            printf '%s\n' \
+              '[Service]' \
+              'Nice=-10' \
+              'OOMScoreAdjust=-500' \
+              'Environment="GLIBC_TUNABLES=glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=65536:glibc.malloc.mmap_threshold=65536"' \
+              'Environment="mesa_glthread=true"' \
+              'Environment="RUST_LOG=warn"' \
+              > "$pkgdir/usr/lib/systemd/user/niri.service.d/10-zen3-tuning.conf"
+            chmod 0644 "$pkgdir/usr/lib/systemd/user/niri.service.d/10-zen3-tuning.conf"
           }
           EOF
 
           chown -R builder:builder /home/builder
 
       - name: Build package
-        shell: bash
+        if: steps.check.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          sed -i 's/^COMPRESSZST=.*/COMPRESSZST=(zstd -c -T0 --ultra -22 -)/' /etc/makepkg.conf
-
-          su builder -s /bin/bash -c '
-            set -euo pipefail
-            export PACKAGER="Ravi Kishor <github@ravi>"
-            export MAKEFLAGS="-j$(nproc)"
-            cd /home/builder/niri-build
-            makepkg --nodeps --noextract --clean --noconfirm
-            sccache --show-stats || true
+          su - builder -c '
+            export CARGO_BUILD_JOBS="$(nproc)"
+            cd ~
+            makepkg --noconfirm --needed
           '
 
       - name: Prepare release
+        if: steps.check.outputs.skip != 'true'
         id: pkg
-        shell: bash
         run: |
           set -euo pipefail
-          PKG_PATH="$(find /home/builder/niri-build -maxdepth 1 -type f -name 'niri-git-*-x86_64.pkg.tar.zst' -print -quit)"
-          [[ -n "$PKG_PATH" ]] || { echo "ERROR: Built package not found"; exit 1; }
-
-          PKG_FILE="$(basename "$PKG_PATH")"
-          VERSION="$(echo "$PKG_FILE" | sed -E 's/^niri-git-(.*)-x86_64\.pkg\.tar\.zst/\1/')"
+          PKG_PATH=$(find /home/builder -maxdepth 1 -type f -name "niri-git-*-x86_64.pkg.tar.zst" | head -n 1)
+          test -n "$PKG_PATH"
+          PKG_FILE=$(basename "$PKG_PATH")
+          VERSION=$(echo "$PKG_FILE" | sed -E 's/^niri-git-(.*)-x86_64\.pkg\.tar\.zst/\1/')
 
           mkdir -p release
-          NEW_FILE="niri-git-${VERSION}-znver3-thin.pkg.tar.zst"
-          cp "$PKG_PATH" "release/$NEW_FILE"
-          sha256sum "release/$NEW_FILE" > "release/${NEW_FILE}.sha256"
+          cp "$PKG_PATH" "release/$PKG_FILE"
+          sha256sum "release/$PKG_FILE" > "release/${PKG_FILE}.sha256"
+
+          echo "Binary size:"
+          ls -lh /home/builder/cargo-target/release/niri
+          echo "Package size:"
+          ls -lh "release/$PKG_FILE"
 
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          ls -lh release/
+          echo "tag=${VERSION}-zen3" >> "$GITHUB_OUTPUT"
+
+      - name: Check if release tag already exists
+        if: steps.check.outputs.skip != 'true'
+        id: check_release
+        run: |
+          set -euo pipefail
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/${{ steps.pkg.outputs.tag }}")
+          if [ "$STATUS" = "200" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload artifact
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: niri-zen3-${{ steps.pkg.outputs.version }}
+          path: release/*.pkg.tar.zst
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        if: steps.check.outputs.skip != 'true' && steps.check_release.outputs.exists != 'true'
+        uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.pkg.outputs.version }}-znver3-thin
-          name: niri-git ${{ steps.pkg.outputs.version }} (Zen 3 + Thin LTO)
+          tag_name: ${{ steps.pkg.outputs.tag }}
+          name: niri-git ${{ steps.pkg.outputs.version }} (Zen3 + Fat LTO)
           files: |
             release/*.pkg.tar.zst
             release/*.sha256
